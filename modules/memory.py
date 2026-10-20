@@ -3,6 +3,8 @@
 Description: Memory module with grouping and colorized process breakdown
 Author: thnikk
 """
+import time
+
 import common as c
 import psutil
 import gi
@@ -77,6 +79,9 @@ class MemoryBar(c.PillBar):
 
 class Memory(c.BaseModule):
     DEFAULT_INTERVAL = 5
+    # Re-read PSS at most this often while a popover is open. Reading
+    # smaps for every process in the top groups is comparatively costly.
+    PSS_REFRESH_INTERVAL = 15
     SCHEMA = {
         'interval': {
             'type': 'integer',
@@ -90,7 +95,10 @@ class Memory(c.BaseModule):
             'type': 'boolean',
             'default': True,
             'label': 'Group Processes',
-            'description': 'Group child process memory into parent processes'
+            'description': (
+                'Group child process memory into parent processes. Uses PSS '
+                'so shared pages from forked workers are not counted twice.'
+            )
         },
         'colorize_processes': {
             'type': 'boolean',
@@ -117,6 +125,84 @@ class Memory(c.BaseModule):
         '#89b4fa', '#b4befe', '#cba6f7', '#f5c2e7', '#f2cdcd'
     ]
 
+    def __init__(self, name, config):
+        super().__init__(name, config)
+        # Popovers currently mapped to the screen (tracked on the GTK
+        # thread, read by the worker thread).
+        self._open_popovers = set()
+        # pid/create_time -> PSS in bytes, retained between refreshes so
+        # the worker does not parse smaps every interval.
+        self._pss_cache = {}
+        self._pss_refreshed_at = 0.0
+
+    @staticmethod
+    def _read_pss(pid):
+        """Return resident PSS for a PID in bytes, or None if unavailable."""
+        try:
+            with open(f'/proc/{pid}/smaps_rollup', 'r') as f:
+                for line in f:
+                    if line.startswith('Pss:'):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError):
+            pass
+        # Fallback for kernels without smaps_rollup (or restricted /proc).
+        try:
+            return psutil.Process(pid).memory_full_info().pss
+        except psutil.Error:
+            return None
+
+    def _apply_pss(self, top_items):
+        """
+        Replace aggregated RSS with summed PSS for displayed process groups.
+
+        Summing RSS across a process tree double-counts pages shared
+        between forked children (e.g. PyTorch compile workers), which can
+        make a group look several times larger than the memory it really
+        occupies. PSS splits each shared page between its owners, so the
+        sum is a realistic resident total.
+
+        PSS requires reading smaps, so only the groups that are actually
+        displayed are measured. Cached values are reused while the
+        popover is closed; opening it forces a fresh fetch and refresh.
+        """
+        now = time.monotonic()
+        refresh = (
+            bool(self._open_popovers) and
+            now - self._pss_refreshed_at >= self.PSS_REFRESH_INTERVAL
+        )
+        if refresh:
+            self._pss_refreshed_at = now
+        seen = set()
+
+        for group in top_items:
+            total = 0
+            complete = True
+            for pid, create_time in group.get('members', []):
+                key = (pid, create_time)
+                seen.add(key)
+                cached = self._pss_cache.get(key)
+                if cached is not None and not refresh:
+                    total += cached
+                    continue
+
+                pss = self._read_pss(pid)
+                if pss is None:
+                    complete = False
+                    break
+                self._pss_cache[key] = pss
+                total += pss
+
+            if complete:
+                group['pss'] = total
+
+        # Drop entries for processes that left the displayed groups so
+        # the cache cannot grow without bound.
+        if any(key not in seen for key in self._pss_cache):
+            self._pss_cache = {
+                key: value for key, value in self._pss_cache.items()
+                if key in seen
+            }
+
     def fetch_data(self):
         """ Get memory usage """
         mem = psutil.virtual_memory()
@@ -135,7 +221,8 @@ class Memory(c.BaseModule):
             if self.config.get('group_processes', True):
                 all_procs = {}
                 for p in psutil.process_iter(
-                        ['name', 'ppid', 'exe', 'cmdline', 'memory_info']):
+                        ['name', 'ppid', 'exe', 'cmdline', 'memory_info',
+                         'create_time']):
                     try:
                         info = p.info
                         info['pid'] = p.pid
@@ -191,13 +278,20 @@ class Memory(c.BaseModule):
                             'pid': r_pid,
                             'name': root['name'],
                             'cmd': full_cmd,
-                            'rss': 0
+                            'rss': 0,
+                            'members': []
                         }
                     aggregates[r_pid]['rss'] += all_procs[pid]['rss']
+                    aggregates[r_pid]['members'].append(
+                        (pid, all_procs[pid].get('create_time')))
 
                 top_items = sorted(aggregates.values(),
                                    key=lambda x: x['rss'],
                                    reverse=True)[:10]
+
+                # Rank with RSS (cheap), then report PSS so shared pages
+                # are not counted once per forked child.
+                self._apply_pss(top_items)
             else:
                 top_items = []
                 procs_list = list(psutil.process_iter(
@@ -226,7 +320,7 @@ class Memory(c.BaseModule):
                         continue
 
             for i, g in enumerate(top_items):
-                mem_bytes = g['rss']
+                mem_bytes = g.get('pss', g['rss'])
                 mem_str = (f"{mem_bytes / (1024 ** 3):.1f} GB"
                            if mem_bytes > 1024 ** 3
                            else f"{mem_bytes / (1024 ** 2):.0f} MB")
@@ -458,6 +552,18 @@ class Memory(c.BaseModule):
         })
         return main_box
 
+    def _on_popover_map(self, popover):
+        """Refresh process stats with PSS while the popover is visible."""
+        self._open_popovers.add(popover)
+        # Force a fresh PSS pass on open regardless of the refresh throttle.
+        self._pss_refreshed_at = 0.0
+        import module
+        module.force_update(self.name)
+
+    def _on_popover_unmap(self, popover):
+        """Stop refreshing PSS once the popover is hidden."""
+        self._open_popovers.discard(popover)
+
     def create_widget(self, bar):
         # Use base class create_widget to benefit from weakref-protected subscription
         m = super().create_widget(bar)
@@ -478,6 +584,11 @@ class Memory(c.BaseModule):
 
         if not widget.get_popover():
             widget.set_widget(self.build_popover(widget, data))
+            popover = widget.get_popover()
+            if popover:
+                popover.connect('map', self._on_popover_map)
+                popover.connect('unmap', self._on_popover_unmap)
+                popover.connect('destroy', self._on_popover_unmap)
 
         if hasattr(widget, 'popover_widgets'):
             pw = widget.popover_widgets
