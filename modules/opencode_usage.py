@@ -5,7 +5,8 @@ Author: thnikk
 """
 import json
 import os
-from datetime import datetime, timezone
+import sqlite3
+from datetime import datetime, timedelta, timezone
 import requests
 import common as c
 import gi
@@ -21,6 +22,13 @@ WINDOW_LABELS = {
     'monthly': 'Monthly',
 }
 
+# Nominal window lengths, used to bound the local per-model aggregation
+WINDOW_DURATIONS = {
+    'rolling': timedelta(hours=5),
+    'weekly': timedelta(days=7),
+    'monthly': timedelta(days=30),
+}
+
 # Severity colors (rgb tuples) and CSS classes matching style.css
 SEVERITY_COLORS = {
     'green': (0.639, 0.741, 0.549),   # #a3be8c
@@ -33,11 +41,21 @@ SEVERITY_CLASS = {
     'red': 'red-fg',
 }
 
+# Neutral color for the per-model bars (#8fa1be)
+MODEL_BAR_COLOR = (0.561, 0.631, 0.745)
+
 
 def opencode_auth_path():
     """Path to OpenCode's own auth.json (honors XDG_DATA_HOME)."""
     data_home = os.environ.get('XDG_DATA_HOME') or '~/.local/share'
     return os.path.expanduser(os.path.join(data_home, 'opencode', 'auth.json'))
+
+
+def opencode_db_path():
+    """Path to OpenCode's database (honors XDG_DATA_HOME)."""
+    data_home = os.environ.get('XDG_DATA_HOME') or '~/.local/share'
+    return os.path.expanduser(
+        os.path.join(data_home, 'opencode', 'opencode.db'))
 
 
 class OpenCodeUsage(c.BaseModule):
@@ -108,6 +126,32 @@ class OpenCodeUsage(c.BaseModule):
             'description': 'Percent at which the widget turns red',
             'min': 0,
             'max': 100
+        },
+        'per_model': {
+            'type': 'boolean',
+            'default': True,
+            'label': 'Per-Model Usage',
+            'description': (
+                "Show per-model cost from OpenCode's local database "
+                '(this machine only)'
+            )
+        },
+        'models_shown': {
+            'type': 'integer',
+            'default': 5,
+            'label': 'Models Shown',
+            'description': 'How many models to list in the popover',
+            'min': 1,
+            'max': 15
+        },
+        'db_path': {
+            'type': 'string',
+            'default': '',
+            'label': 'Database Path',
+            'description': (
+                'Override the OpenCode database path '
+                '(default: ~/.local/share/opencode/opencode.db)'
+            )
         }
     }
 
@@ -173,6 +217,74 @@ class OpenCodeUsage(c.BaseModule):
         """Resolve the bar icon from config (defaults to the linux glyph)."""
         icon = self.config.get('icon')
         return '\uf121' if icon is None else icon
+
+    def _db_path(self):
+        """Resolve the OpenCode database path."""
+        override = (self.config.get('db_path') or '').strip()
+        if override:
+            return os.path.expanduser(override)
+        return opencode_db_path()
+
+    def _window_start_ms(self, window, windows):
+        """Epoch ms marking the start of a usage window."""
+        duration = WINDOW_DURATIONS.get(window, WINDOW_DURATIONS['monthly'])
+        resets_at = (windows.get(window) or {}).get('resets_at')
+        if resets_at:
+            try:
+                end = datetime.fromisoformat(
+                    str(resets_at).replace('Z', '+00:00'))
+                return int((end - duration).timestamp() * 1000)
+            except (ValueError, TypeError):
+                pass
+        return int((datetime.now(timezone.utc) - duration).timestamp() * 1000)
+
+    def _fetch_models(self, window, windows):
+        """Aggregate per-model cost from OpenCode's local database."""
+        path = self._db_path()
+        if not os.path.exists(path):
+            return []
+        limit = max(1, int(self.config.get('models_shown', 5)))
+        query = (
+            "SELECT json_extract(model, '$.id') AS model, "
+            "round(sum(cost), 4) AS cost, "
+            "sum(tokens_input + tokens_output) AS tokens "
+            "FROM session_v2 "
+            "WHERE json_extract(model, '$.providerID') = 'opencode-go' "
+            "AND time_updated >= ? "
+            "GROUP BY model ORDER BY cost DESC LIMIT ?"
+        )
+        try:
+            conn = sqlite3.connect(
+                f'file:{path}?mode=ro', uri=True, timeout=2)
+            try:
+                rows = conn.execute(
+                    query,
+                    (self._window_start_ms(window, windows), limit)
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception as e:
+            c.print_debug(
+                f'OpenCode usage: local DB query failed: {e}',
+                color='yellow')
+            return []
+        models = []
+        for model, cost, tokens in rows:
+            if not model:
+                continue
+            models.append({
+                'model': str(model),
+                'cost': float(cost or 0),
+                'tokens': int(tokens or 0)
+            })
+        return models
+
+    @staticmethod
+    def _fmt_cost(cost):
+        """Format a dollar amount compactly."""
+        if cost < 0.01:
+            return '<$0.01'
+        return f'${cost:.2f}'
 
     def fetch_data(self):
         """Fetch OpenCode Go usage windows."""
@@ -244,13 +356,20 @@ class OpenCodeUsage(c.BaseModule):
         except Exception:
             text = f'{percent}%'
 
+        if self.config.get('per_model', True):
+            window = selected if selected in WINDOW_DURATIONS else 'monthly'
+            models = self._fetch_models(window, windows)
+        else:
+            models = []
+
         return {
             'windows': windows,
             'worst': max(w['percent'] for w in windows.values()),
             'selected': selected,
             'percent': percent,
             'icon': icon,
-            'text': text
+            'text': text,
+            'models': models
         }
 
     def _severity(self, percent):
@@ -331,6 +450,34 @@ class OpenCodeUsage(c.BaseModule):
             if name != WINDOWS[-1]:
                 body.append(c.sep('h'))
 
+        models = data.get('models') or []
+        if models:
+            body.append(c.sep('h'))
+            body.append(c.label('By model', style='title', ha='start'))
+            max_cost = max(
+                (m.get('cost', 0) for m in models), default=0) or 1
+            for model in models:
+                cost = model.get('cost', 0)
+                row = c.box('v', spacing=4)
+
+                head = c.box('h', spacing=10)
+                head.append(c.label(
+                    model.get('model', ''), he=True, ha='start'))
+                head.append(c.label(
+                    self._fmt_cost(cost), style='gray',
+                    he=True, ha='end'))
+                row.append(head)
+
+                bar = c.PillBar(height=8, radius=4)
+                bar.set_hexpand(True)
+                bar.update([{
+                    'percent': max(0, min(100, int((cost / max_cost) * 100))),
+                    'color': MODEL_BAR_COLOR
+                }])
+                row.append(bar)
+
+                body.append(row)
+
         main_box.append(body)
         return main_box
 
@@ -349,12 +496,17 @@ class OpenCodeUsage(c.BaseModule):
             c.add_style(widget, SEVERITY_CLASS[severity])
 
         # Rebuild the popover only when the underlying data changes
+        models = data.get('models') or []
         fingerprint = (
             data.get('selected'),
             data.get('worst'),
             tuple(
                 (w.get('percent'), w.get('status'), w.get('resets_at'))
                 for w in data['windows'].values()
+            ),
+            tuple(
+                (m.get('model'), m.get('cost'), m.get('tokens'))
+                for m in models
             )
         )
         if fingerprint == getattr(widget, '_opencode_fingerprint', None) \

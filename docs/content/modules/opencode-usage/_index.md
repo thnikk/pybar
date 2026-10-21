@@ -47,12 +47,19 @@ The module looks for a key in this order, using the first one it finds:
 | `icon`          | string   | `'\uf121'` | Icon shown before the text (empty string to hide)  |
 | `warn`          | integer  | `80`       | Percent at which the widget turns orange           |
 | `critical`      | integer  | `95`       | Percent at which the widget turns red              |
+| `per_model`     | boolean  | `true`     | Show per-model cost from OpenCode's local database |
+| `models_shown`  | integer  | `5`        | How many models to list in the popover             |
+| `db_path`       | string   | `''`       | Override the OpenCode database path                |
 
 ## Notes
 
 - Clicking the module opens a popover with a bar for each window and its reset
   time underneath.
 - The widget turns orange at the `warn` threshold and red at `critical`.
+- The "By model" section lists the top models by cost for the selected window,
+  read from OpenCode's local database (`session_v2`). It only covers sessions
+  from this machine and is approximate, so it won't exactly match the
+  dashboard; free and non-Go providers aren't counted.
 - Go-only: a key without a Go subscription gets a `403` and the module stays
   hidden. Zen balance isn't covered since there's no official API for it.
 - If the key is missing or the request fails, the module hides instead of

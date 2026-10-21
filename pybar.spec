@@ -42,6 +42,7 @@ a = Analysis(
             'evdev',
             'icalendar',
             'caldav',
+            'sqlite3',
         ]
     ),
     hookspath=[],
