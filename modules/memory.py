@@ -3,6 +3,8 @@
 Description: Memory module with grouping and colorized process breakdown
 Author: thnikk
 """
+import glob
+import os
 import time
 
 import common as c
@@ -19,7 +21,8 @@ class MemoryBar(c.PillBar):
         super().__init__(height=height, radius=radius, wrap_width=40, hover_delay=0)
         self.set_has_tooltip(False)
 
-    def update(self, percent, procs=None, proc_percent=None):
+    def update(self, percent, procs=None, proc_percent=None,
+               unaccounted_text=None):
         procs = procs or []
         segments = []
 
@@ -62,7 +65,7 @@ class MemoryBar(c.PillBar):
                 segments.append({
                     'percent': visible_unaccounted,
                     'color': (0.5, 0.5, 0.5),
-                    'tooltip': "Unaccounted"
+                    'tooltip': unaccounted_text or "Unaccounted"
                 })
         else:
             # Fallback for swap or if proc_percent is missing
@@ -80,8 +83,17 @@ class MemoryBar(c.PillBar):
 class Memory(c.BaseModule):
     DEFAULT_INTERVAL = 5
     # Re-read PSS at most this often while a popover is open. Reading
-    # smaps for every process in the top groups is comparatively costly.
+    # smaps for every process is comparatively costly.
     PSS_REFRESH_INTERVAL = 15
+    # Number of groups displayed in the popover.
+    TOP_COUNT = 10
+    # Groups ranked by RSS that are measured with PSS before re-ranking.
+    # PSS can only shrink a group, so the real top list is among these.
+    PSS_CANDIDATES = 25
+    # Categories smaller than this are left out of the unaccounted tooltip.
+    BREAKDOWN_MIN = 64 * 1024 ** 2
+    # Largest tmpfs mounts shown individually before the rest are summed.
+    TMPFS_ITEMS = 3
     SCHEMA = {
         'interval': {
             'type': 'integer',
@@ -134,6 +146,8 @@ class Memory(c.BaseModule):
         # the worker does not parse smaps every interval.
         self._pss_cache = {}
         self._pss_refreshed_at = 0.0
+        # Summed PSS of every process, used for the unaccounted slice.
+        self._total_pss = None
 
     @staticmethod
     def _read_pss(pid):
@@ -151,19 +165,187 @@ class Memory(c.BaseModule):
         except psutil.Error:
             return None
 
-    def _apply_pss(self, top_items):
+    @staticmethod
+    def _read_meminfo():
+        """ Read /proc/meminfo into a dict of byte values """
+        values = {}
+        try:
+            with open('/proc/meminfo', 'r') as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    values[parts[0].rstrip(':')] = int(parts[1]) * 1024
+        except (OSError, ValueError):
+            pass
+        return values
+
+    @staticmethod
+    def _tmpfs_usage():
+        """ Return (mount point, used bytes) for mounted tmpfs filesystems """
+        mounts = []
+        try:
+            with open('/proc/mounts', 'r') as f:
+                lines = f.readlines()
+        except OSError:
+            return mounts
+
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 3 or parts[2] != 'tmpfs':
+                continue
+            mount = parts[1].replace('\\040', ' ')
+            try:
+                stat = os.statvfs(mount)
+            except OSError:
+                continue
+            used = (stat.f_blocks - stat.f_bfree) * stat.f_frsize
+            if used > 0:
+                mounts.append((mount, used))
+        return mounts
+
+    @staticmethod
+    def _format_bytes(value):
+        """ Format a byte count for display """
+        if value >= 1024 ** 3:
+            return f"{value / (1024 ** 3):.1f} GB"
+        return f"{value / (1024 ** 2):.0f} MB"
+
+    def _system_breakdown(self, meminfo):
+        """ List known system memory users not attributed to processes """
+        items = []
+
+        def add(label, value):
+            if value >= self.BREAKDOWN_MIN:
+                items.append({'label': label, 'bytes': int(value)})
+
+        # Compressed swap: zram reports its footprint in mm_stat while
+        # zswap reports its compressed size directly in meminfo.
+        zram = 0
+        for path in glob.glob('/sys/block/zram*/mm_stat'):
+            try:
+                with open(path, 'r') as f:
+                    zram += int(f.read().split()[2])
+            except (OSError, ValueError, IndexError):
+                continue
+        if zram:
+            add('zram (compressed swap)', zram)
+        else:
+            add('zswap', meminfo.get('Zswap', 0))
+
+        # Show the largest tmpfs mounts separately, then the remainder.
+        mounts = sorted(
+            self._tmpfs_usage(), key=lambda item: item[1], reverse=True)
+        shown = 0
+        rest = 0
+        for mount, used in mounts:
+            if shown < self.TMPFS_ITEMS and used >= self.BREAKDOWN_MIN:
+                add(f'tmpfs {mount}', used)
+                shown += 1
+            else:
+                rest += used
+        add('other tmpfs', rest)
+
+        add('GPU driver (RAM)',
+            meminfo.get('GPUActive', 0) + meminfo.get('GPUReclaim', 0))
+        add('slab (unreclaimable)', meminfo.get('SUnreclaim', 0))
+        add('page tables',
+            meminfo.get('PageTables', 0) + meminfo.get('SecPageTables', 0))
+        add('kernel stacks', meminfo.get('KernelStack', 0))
+        items.sort(key=lambda item: item['bytes'], reverse=True)
+        return items
+
+    def _unaccounted_text(self, items):
+        """ Build the hover text describing the unaccounted slice """
+        lines = ["Not attributed to processes (approx.):"]
+        lines.extend(
+            f"{item['label']}: {self._format_bytes(item['bytes'])}"
+            for item in items
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_cmd(root):
+        """ Build a full command line from a process info dict """
+        cmdline = root.get('cmdline') or []
+        if cmdline:
+            exe_path = root.get('exe') or cmdline[0]
+            args = cmdline[1:] if len(cmdline) > 1 else []
+            return f"{exe_path} {' '.join(args)}".strip()
+        return root.get('exe') or root['name']
+
+    def _group_processes(self, all_procs):
+        """ Fold child processes into the root of their process tree """
+        repr_cache = {}
+
+        def get_repr(pid, depth=0):
+            if pid in repr_cache:
+                return repr_cache[pid]
+            if depth > 10:
+                return pid
+            curr = all_procs.get(pid)
+            if not curr:
+                return pid
+            ppid = curr['ppid']
+            parent = all_procs.get(ppid)
+            if not parent or ppid <= 1:
+                return pid
+
+            shared_exe = (curr['exe'] and parent['exe'] and
+                          curr['exe'] == parent['exe'])
+            name_in_cmd = (parent['name'].lower() in
+                           curr['cmd'].lower())
+            if shared_exe or name_in_cmd:
+                res = get_repr(ppid, depth + 1)
+                repr_cache[pid] = res
+                return res
+            repr_cache[pid] = pid
+            return pid
+
+        aggregates = {}
+        for pid, info in all_procs.items():
+            r_pid = get_repr(pid)
+            if r_pid not in aggregates:
+                root = all_procs.get(r_pid, info)
+                aggregates[r_pid] = {
+                    'pid': r_pid,
+                    'name': root['name'],
+                    'cmd': self._build_cmd(root),
+                    'rss': 0,
+                    'members': []
+                }
+            aggregates[r_pid]['rss'] += info['rss']
+            aggregates[r_pid]['members'].append(
+                (pid, info.get('create_time')))
+        return list(aggregates.values())
+
+    def _sweep_pss(self, all_procs):
+        """ Measure every process, returning (cache, total PSS) """
+        cache = {}
+        total = 0
+        for pid, info in all_procs.items():
+            pss = self._read_pss(pid)
+            if pss is None:
+                # Restricted processes and kernel threads fall back to
+                # RSS (usually 0) so their memory still counts.
+                pss = info.get('rss') or 0
+            cache[(pid, info.get('create_time'))] = pss
+            total += pss
+        return cache, total
+
+    def _apply_pss(self, aggregates, all_procs):
         """
-        Replace aggregated RSS with summed PSS for displayed process groups.
+        Measure PSS for candidate groups, then return the top groups.
 
-        Summing RSS across a process tree double-counts pages shared
-        between forked children (e.g. PyTorch compile workers), which can
-        make a group look several times larger than the memory it really
-        occupies. PSS splits each shared page between its owners, so the
-        sum is a realistic resident total.
+        RSS is only used to pick the candidate set because ranking by RSS
+        overstates groups whose children share pages. PSS splits each
+        shared page between its owners, so it is the realistic resident
+        total, and since PSS <= RSS the displayed top list is always
+        within the RSS-ranked candidates.
 
-        PSS requires reading smaps, so only the groups that are actually
-        displayed are measured. Cached values are reused while the
-        popover is closed; opening it forces a fresh fetch and refresh.
+        The full sweep needed for the unaccounted total is comparatively
+        expensive (a fraction of a second on a busy desktop), so it only
+        runs while a popover is open, at most every PSS_REFRESH_INTERVAL.
         """
         now = time.monotonic()
         refresh = (
@@ -172,36 +354,46 @@ class Memory(c.BaseModule):
         )
         if refresh:
             self._pss_refreshed_at = now
-        seen = set()
 
-        for group in top_items:
+        candidates = sorted(
+            aggregates, key=lambda g: g['rss'], reverse=True
+        )[:self.PSS_CANDIDATES]
+
+        if refresh or self._total_pss is None:
+            self._pss_cache, self._total_pss = self._sweep_pss(all_procs)
+        cache = self._pss_cache
+
+        for group in candidates:
             total = 0
-            complete = True
-            for pid, create_time in group.get('members', []):
+            for pid, create_time in group['members']:
                 key = (pid, create_time)
-                seen.add(key)
-                cached = self._pss_cache.get(key)
-                if cached is not None and not refresh:
-                    total += cached
-                    continue
-
-                pss = self._read_pss(pid)
+                pss = cache.get(key)
                 if pss is None:
-                    complete = False
-                    break
-                self._pss_cache[key] = pss
+                    pss = self._read_pss(pid)
+                    if pss is not None:
+                        cache[key] = pss
+                if pss is None:
+                    # Exited or restricted member: fall back to RSS for
+                    # this member only, not the whole group.
+                    info = all_procs.get(pid)
+                    pss = info.get('rss', 0) if info else 0
                 total += pss
+            group['pss'] = total
 
-            if complete:
-                group['pss'] = total
-
-        # Drop entries for processes that left the displayed groups so
-        # the cache cannot grow without bound.
-        if any(key not in seen for key in self._pss_cache):
+        # Drop entries for processes that no longer exist so the cache
+        # cannot grow without bound while the popover is closed.
+        live = {
+            (pid, info.get('create_time'))
+            for pid, info in all_procs.items()
+        }
+        if any(key not in live for key in cache):
             self._pss_cache = {
-                key: value for key, value in self._pss_cache.items()
-                if key in seen
+                key: value for key, value in cache.items()
+                if key in live
             }
+
+        candidates.sort(key=lambda g: g['pss'], reverse=True)
+        return candidates[:self.TOP_COUNT]
 
     def fetch_data(self):
         """ Get memory usage """
@@ -216,114 +408,41 @@ class Memory(c.BaseModule):
         used_swap = round(swap.used / (1024.0 ** 3), 1)
 
         procs = []
-        total_proc_rss = 0
+        proc_percent = None
         try:
+            all_procs = {}
+            for p in psutil.process_iter(
+                    ['name', 'ppid', 'exe', 'cmdline', 'memory_info',
+                     'create_time']):
+                try:
+                    info = p.info
+                    info['pid'] = p.pid
+                    info['rss'] = (info['memory_info'].rss
+                                   if info['memory_info'] else 0)
+                    info['cmd'] = " ".join(info['cmdline'] or [])
+                    all_procs[p.pid] = info
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+
             if self.config.get('group_processes', True):
-                all_procs = {}
-                for p in psutil.process_iter(
-                        ['name', 'ppid', 'exe', 'cmdline', 'memory_info',
-                         'create_time']):
-                    try:
-                        info = p.info
-                        info['pid'] = p.pid
-                        info['rss'] = (info['memory_info'].rss
-                                       if info['memory_info'] else 0)
-                        total_proc_rss += info['rss']
-                        info['cmd'] = " ".join(info['cmdline'] or [])
-                        all_procs[p.pid] = info
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        continue
-
-                repr_cache = {}
-
-                def get_repr(pid, depth=0):
-                    if pid in repr_cache:
-                        return repr_cache[pid]
-                    if depth > 10:
-                        return pid
-                    curr = all_procs.get(pid)
-                    if not curr:
-                        return pid
-                    ppid = curr['ppid']
-                    parent = all_procs.get(ppid)
-                    if not parent or ppid <= 1:
-                        return pid
-
-                    shared_exe = (curr['exe'] and parent['exe'] and
-                                  curr['exe'] == parent['exe'])
-                    name_in_cmd = (parent['name'].lower() in
-                                   curr['cmd'].lower())
-                    if shared_exe or name_in_cmd:
-                        res = get_repr(ppid, depth + 1)
-                        repr_cache[pid] = res
-                        return res
-                    repr_cache[pid] = pid
-                    return pid
-
-                aggregates = {}
-                for pid in all_procs:
-                    r_pid = get_repr(pid)
-                    if r_pid not in aggregates:
-                        root = all_procs[r_pid]
-                        # Build full command from exe path + cmdline args
-                        cmdline = root.get('cmdline') or []
-                        if cmdline:
-                            # Use exe as the executable path, fall back to cmdline[0]
-                            exe_path = root.get('exe') or cmdline[0]
-                            args = cmdline[1:] if len(cmdline) > 1 else []
-                            full_cmd = f"{exe_path} {' '.join(args)}".strip()
-                        else:
-                            full_cmd = root.get('exe') or root['name']
-                        aggregates[r_pid] = {
-                            'pid': r_pid,
-                            'name': root['name'],
-                            'cmd': full_cmd,
-                            'rss': 0,
-                            'members': []
-                        }
-                    aggregates[r_pid]['rss'] += all_procs[pid]['rss']
-                    aggregates[r_pid]['members'].append(
-                        (pid, all_procs[pid].get('create_time')))
-
-                top_items = sorted(aggregates.values(),
-                                   key=lambda x: x['rss'],
-                                   reverse=True)[:10]
-
-                # Rank with RSS (cheap), then report PSS so shared pages
-                # are not counted once per forked child.
-                self._apply_pss(top_items)
+                aggregates = self._group_processes(all_procs)
             else:
-                top_items = []
-                procs_list = list(psutil.process_iter(
-                    ['name', 'cmdline', 'memory_info']))
+                aggregates = [{
+                    'pid': pid,
+                    'name': info['name'],
+                    'cmd': info['cmd'] or info['name'],
+                    'rss': info['rss'],
+                    'members': [(pid, info.get('create_time'))]
+                } for pid, info in all_procs.items()]
 
-                # Sum total RSS
-                for p in procs_list:
-                    try:
-                        total_proc_rss += p.info['memory_info'].rss
-                    except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
-                        pass
+            top_items = self._apply_pss(aggregates, all_procs)
 
-                for p in sorted(
-                    procs_list,
-                    key=lambda p: p.info['memory_info'].rss,
-                    reverse=True
-                )[:10]:
-                    try:
-                        top_items.append({
-                            'pid': p.pid,
-                            'name': p.info['name'],
-                            'cmd': " ".join(p.info['cmdline'] or []) or p.info['name'],
-                            'rss': p.info['memory_info'].rss
-                        })
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        continue
+            if self._total_pss is not None:
+                proc_percent = (self._total_pss / total_bytes) * 100
 
             for i, g in enumerate(top_items):
                 mem_bytes = g.get('pss', g['rss'])
-                mem_str = (f"{mem_bytes / (1024 ** 3):.1f} GB"
-                           if mem_bytes > 1024 ** 3
-                           else f"{mem_bytes / (1024 ** 2):.0f} MB")
+                mem_str = self._format_bytes(mem_bytes)
 
                 proc_data = {
                     "pid": g['pid'],
@@ -350,16 +469,21 @@ class Memory(c.BaseModule):
         # which accumulates ~2 MB/min of Python heap over time.
         psutil.process_iter.cache_clear()
 
+        system_breakdown = self._system_breakdown(self._read_meminfo())
+        unaccounted_text = self._unaccounted_text(system_breakdown)
+
         return {
             "total": total,
             "used": used,
             "percent": mem.percent,
-            "proc_percent": (total_proc_rss / total_bytes) * 100,
+            "proc_percent": proc_percent,
             "swap_total": total_swap,
             "swap_used": used_swap,
             "swap_percent": swap.percent,
             "text": f"{round(used)}",
-            "procs": procs
+            "procs": procs,
+            "system_breakdown": system_breakdown,
+            "unaccounted_text": unaccounted_text
         }
 
     def _on_kill_btn_clicked(self, btn):
@@ -431,7 +555,11 @@ class Memory(c.BaseModule):
         ram_row.append(ram_top)
 
         ram_bar = MemoryBar()
-        ram_bar.update(data['percent'], data.get('procs', []))
+        show_unaccounted = self.config.get('show_unaccounted', True)
+        proc_percent = (data.get('proc_percent')
+                        if show_unaccounted else None)
+        ram_bar.update(data['percent'], data.get('procs', []), proc_percent,
+                       data.get('unaccounted_text'))
         ram_row.append(ram_bar)
         widget.popover_widgets['ram_bar'] = ram_bar
 
@@ -594,11 +722,12 @@ class Memory(c.BaseModule):
             pw = widget.popover_widgets
             pw['ram_val'].set_text(f"{data['used']}GB / {data['total']}GB")
             if 'ram_bar' in pw:
-                show_unaccounted = self.config.get('show_unaccounted', False)
+                show_unaccounted = self.config.get('show_unaccounted', True)
                 proc_percent = data.get(
                     'proc_percent') if show_unaccounted else None
                 pw['ram_bar'].update(
-                    data['percent'], data.get('procs', []), proc_percent)
+                    data['percent'], data.get('procs', []), proc_percent,
+                    data.get('unaccounted_text'))
 
             pw['swap_val'].set_text(
                 f"{data['swap_used']}GB / {data['total_swap'] if 'total_swap' in data else data['swap_total']}GB")
