@@ -148,6 +148,8 @@ class Memory(c.BaseModule):
         self._pss_refreshed_at = 0.0
         # Summed PSS of every process, used for the unaccounted slice.
         self._total_pss = None
+        # Latest system breakdown text, shown when hovering the bar item.
+        self._breakdown_text = ''
 
     @staticmethod
     def _read_pss(pid):
@@ -255,7 +257,7 @@ class Memory(c.BaseModule):
         items.sort(key=lambda item: item['bytes'], reverse=True)
         return items
 
-    def _unaccounted_text(self, items):
+    def _build_breakdown_text(self, items):
         """ Build the hover text describing the unaccounted slice """
         lines = ["Not attributed to processes (approx.):"]
         lines.extend(
@@ -470,7 +472,7 @@ class Memory(c.BaseModule):
         psutil.process_iter.cache_clear()
 
         system_breakdown = self._system_breakdown(self._read_meminfo())
-        unaccounted_text = self._unaccounted_text(system_breakdown)
+        unaccounted_text = self._build_breakdown_text(system_breakdown)
 
         return {
             "total": total,
@@ -682,6 +684,11 @@ class Memory(c.BaseModule):
 
     def _on_popover_map(self, popover):
         """Refresh process stats with PSS while the popover is visible."""
+        # The bar-item hover text and the popover would otherwise overlap.
+        parent = popover.get_parent()
+        hover = getattr(parent, '_hover_popover', None)
+        if hover:
+            hover.popdown()
         self._open_popovers.add(popover)
         # Force a fresh PSS pass on open regardless of the refresh throttle.
         self._pss_refreshed_at = 0.0
@@ -696,12 +703,17 @@ class Memory(c.BaseModule):
         # Use base class create_widget to benefit from weakref-protected subscription
         m = super().create_widget(bar)
         m.set_icon('')
+        # Show the unaccounted breakdown on hover, without requiring the
+        # popover to be open first.
+        c.set_hover_popover(
+            m, lambda: self._breakdown_text, delay=400, wrap_width=40)
         return m
 
     def update_ui(self, widget, data):
         if not data:
             return
         widget.set_label(data.get('text', ''))
+        self._breakdown_text = data.get('unaccounted_text', '')
 
         compare_data = data.copy()
         compare_data.pop('timestamp', None)
