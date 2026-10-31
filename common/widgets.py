@@ -7,7 +7,9 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Pango', '1.0')
 from gi.repository import Gtk, Gdk, Pango, GObject, GLib  # noqa
 from common.state import state_manager
-from common.helpers import print_debug, add_style, align
+from common.helpers import print_debug, add_style, align, weak_method
+
+import weakref
 
 # Grace period before dismissing popovers after the cursor leaves the
 # bar/popover region, allowing movement across the surface gap.
@@ -261,35 +263,53 @@ def set_hover_popover(widget, text_provider, delay=500, wrap_width=None):
     """
     Attach a HoverPopover to a widget.
     text_provider can be a string or callable returning a string.
+    The popover is created lazily on first hover so widgets that are
+    built in bulk (e.g. long package lists) do not each allocate an
+    idle Gtk.Popover.
     Should only be called once per widget during creation.
     """
-    if hasattr(widget, '_hover_popover'):
+    if getattr(widget, '_hover_popover', None):
         old_popover = widget._hover_popover
-        if old_popover:
-            old_popover.popdown()
-            if hasattr(old_popover, 'unparent'):
-                old_popover.unparent()
+        old_popover.popdown()
+        if hasattr(old_popover, 'unparent'):
+            old_popover.unparent()
+    widget._hover_popover = None
+    # Keep the provider on the widget, not in the signal closure: a
+    # provider may itself capture the widget, and a closure-held strong
+    # reference would become an uncollectable PyGObject cycle.
+    widget._hover_text_provider = text_provider
+    widget_ref = weakref.ref(widget)
 
-    popover = HoverPopover(widget, wrap_width=wrap_width)
-    widget._hover_popover = popover
+    def ensure_popover(target):
+        popover = target._hover_popover
+        if popover is None:
+            popover = HoverPopover(target, wrap_width=wrap_width)
+            target._hover_popover = popover
+        return popover
 
     motion = Gtk.EventControllerMotion.new()
 
     def on_motion(controller, x, y):
-        text = text_provider() if callable(text_provider) else text_provider
+        target = widget_ref()
+        if target is None:
+            return
+        provider = target._hover_text_provider
+        text = provider() if callable(provider) else provider
         if text:
-            popover.show_text(text, x, y, offset=y, delay=delay)
-        else:
-            popover.popdown()
+            ensure_popover(target).show_text(
+                text, x, y, offset=y, delay=delay)
+        elif target._hover_popover:
+            target._hover_popover.popdown()
 
     def on_leave(controller):
-        popover.popdown()
+        target = widget_ref()
+        if target is not None and target._hover_popover:
+            target._hover_popover.popdown()
 
     motion.connect("motion", on_motion)
     motion.connect("leave", on_leave)
     widget.add_controller(motion)
     widget.set_has_tooltip(False)
-    return popover
 
 
 class TruncatedLabel(Gtk.Label):
@@ -304,9 +324,9 @@ class TruncatedLabel(Gtk.Label):
         self._popover_initialized = False
 
         motion = Gtk.EventControllerMotion.new()
-        motion.connect("enter", self._on_enter)
-        motion.connect("motion", self._on_motion)
-        motion.connect("leave", self._on_leave)
+        motion.connect("enter", weak_method(self, "_on_enter"))
+        motion.connect("motion", weak_method(self, "_on_motion"))
+        motion.connect("leave", weak_method(self, "_on_leave"))
         self.add_controller(motion)
         self.set_has_tooltip(False)
 
@@ -383,9 +403,14 @@ def button(label=None, style=None, ha=None, length=None):
             child.set_max_width_chars(length)
             child.set_ellipsize(Pango.EllipsizeMode.END)
 
-            def _hover_text(w=widget, lim=length):
-                t = w.get_label()
-                return t if t and len(t) > lim else None
+            widget_ref = weakref.ref(widget)
+
+            def _hover_text(lim=length):
+                target = widget_ref()
+                if target is None:
+                    return None
+                text = target.get_label()
+                return text if text and len(text) > lim else None
 
             set_hover_popover(widget, _hover_text)
     return widget
@@ -421,8 +446,13 @@ def slider(value, min=0, max=100, style=None, scrollable=True):
             Gtk.EventControllerScrollFlags.VERTICAL)
         scroll_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
+        widget_ref = weakref.ref(widget)
+
         def on_scroll(controller, dx, dy):
-            parent = widget.get_parent()
+            target = widget_ref()
+            if target is None:
+                return False
+            parent = target.get_parent()
             while parent and not isinstance(parent, Gtk.ScrolledWindow):
                 parent = parent.get_parent()
             if parent:
@@ -692,6 +722,8 @@ class Module(Gtk.MenuButton):
                     GObject.signal_handlers_destroy(child)
                 except Exception:
                     pass
+                if hasattr(child, 'unparent'):
+                    child.unparent()
                 child = next_child
 
         self.icon = None

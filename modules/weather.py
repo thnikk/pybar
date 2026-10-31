@@ -486,8 +486,13 @@ class Weather(c.BaseModule):
         scroll_controller = Gtk.EventControllerScroll.new(
             Gtk.EventControllerScrollFlags.VERTICAL)
 
+        scroll_wrapper_ref = weakref.ref(hourly_scroll_wrapper)
+
         def on_scroll(_, _dx, dy):
-            hourly_scroll_wrapper.scroll_by(dy * 50)
+            wrapper = scroll_wrapper_ref()
+            if wrapper is None:
+                return False
+            wrapper.scroll_by(dy * 50)
             return True
 
         scroll_controller.connect("scroll", on_scroll)

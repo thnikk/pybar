@@ -101,6 +101,12 @@ class Updates(c.BaseModule):
         except FileNotFoundError:
             output = []
 
+        # Sort deterministically before applying alert priority. Some
+        # helpers (notably paru's AUR check) return rows in a different
+        # order on every run; without this, identical package lists look
+        # like changed data and force needless popover rebuilds.
+        output.sort()
+
         move = []
         for alert in alerts:
             for line in output:
@@ -320,6 +326,26 @@ class Updates(c.BaseModule):
         m._subscriptions.append(sub_id)
         return m
 
+    @staticmethod
+    def _data_signature(data):
+        """Return an order-insensitive fingerprint of updates data."""
+        managers = data.get('managers', {})
+        return (
+            data.get('total', 0),
+            data.get('terminal'),
+            tuple(
+                (
+                    name,
+                    info.get('command'),
+                    tuple(sorted(
+                        tuple(package)
+                        for package in info.get('packages', [])
+                    )),
+                )
+                for name, info in sorted(managers.items())
+            ),
+        )
+
     def update_ui(self, widget, data):
         if not data:
             widget.set_visible(False)
@@ -329,14 +355,16 @@ class Updates(c.BaseModule):
         widget.set_visible(bool(total))
 
         if not widget.get_active():
-            # Optimization: Don't rebuild popover if data hasn't changed
-            compare_data = data.copy()
-            compare_data.pop('timestamp', None)
-
-            if getattr(widget, 'last_popover_data', None) == compare_data:
+            # Don't rebuild the popover unless the package data actually
+            # changed. Compare an order-insensitive signature because
+            # helper output ordering can vary between runs.
+            signature = self._data_signature(data)
+            if (widget.get_popover() and
+                    getattr(widget, '_updates_signature', None)
+                    == signature):
                 return
 
-            widget.last_popover_data = compare_data
+            widget._updates_signature = signature
             widget.set_widget(self.build_popover(widget, data))
 
 

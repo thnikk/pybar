@@ -11,7 +11,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gtk, Gdk, Pango, PangoCairo, GLib  # noqa
-from common.helpers import _suppress_overshoot, _parse_color, add_style
+from common.helpers import (
+    _suppress_overshoot, _parse_color, add_style, weak_method)
 from common.widgets import HoverPopover
 
 
@@ -59,11 +60,11 @@ class Graph(Gtk.DrawingArea):
         # Centre every point in its own equal-width bin
         self.center_in_bins = center_in_bins
         self.hover_index = -1
-        self.set_draw_func(self.on_draw)
+        self.set_draw_func(weak_method(self, "on_draw"))
 
         motion = Gtk.EventControllerMotion.new()
-        motion.connect("motion", self.on_motion)
-        motion.connect("leave", self.on_leave)
+        motion.connect("motion", weak_method(self, "on_motion"))
+        motion.connect("leave", weak_method(self, "on_leave"))
         self.add_controller(motion)
 
     def on_motion(self, _controller, x, _y):
@@ -483,15 +484,31 @@ class PillBar(Gtk.DrawingArea):
         self.radius = radius
         self.hover_delay = hover_delay
         self.segments = []
-        self.set_draw_func(self.on_draw)
+        self.set_draw_func(weak_method(self, "on_draw"))
         self.set_has_tooltip(True)
-        self.connect("query-tooltip", self.on_query_tooltip)
+        self.connect("query-tooltip", weak_method(self, "on_query_tooltip"))
 
-        self.hover_popover = HoverPopover(self, wrap_width=wrap_width)
+        self.hover_popover = None
+        self._wrap_width = wrap_width
+        self.connect("destroy", weak_method(self, "on_destroy"))
         motion = Gtk.EventControllerMotion.new()
-        motion.connect("motion", self.on_motion)
-        motion.connect("leave", self.on_leave)
+        motion.connect("motion", weak_method(self, "on_motion"))
+        motion.connect("leave", weak_method(self, "on_leave"))
         self.add_controller(motion)
+
+    def _ensure_hover_popover(self):
+        """Create the hover popover on first use."""
+        if self.hover_popover is None:
+            self.hover_popover = HoverPopover(
+                self, wrap_width=self._wrap_width)
+        return self.hover_popover
+
+    def on_destroy(self, _widget):
+        """Release the popover when the drawing area goes away."""
+        if self.hover_popover is not None:
+            self.hover_popover.popdown()
+            self.hover_popover.unparent()
+            self.hover_popover = None
 
     def on_motion(self, controller, x, y):
         if not self.segments:
@@ -502,15 +519,17 @@ class PillBar(Gtk.DrawingArea):
             w = (s["percent"] / 100) * width
             if current_x <= x <= current_x + w:
                 if s.get("tooltip"):
-                    self.hover_popover.show_text(
+                    self._ensure_hover_popover().show_text(
                         s["tooltip"], x, y, offset=y, delay=self.hover_delay
                     )
                     return
             current_x += w
-        self.hover_popover.popdown()
+        if self.hover_popover is not None:
+            self.hover_popover.popdown()
 
     def on_leave(self, controller):
-        self.hover_popover.popdown()
+        if self.hover_popover is not None:
+            self.hover_popover.popdown()
 
     def update(self, segments):
         self.segments = segments or []
@@ -587,7 +606,7 @@ class _ScrollGradientBase(Gtk.Overlay):
             self.get_style_context().add_provider(
                 self._radius_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
-            self.connect("destroy", self._on_destroy)
+            self.connect("destroy", weak_method(self, "_on_destroy"))
         self._flash_opacity = 0.0
         self._flash_dir = 0
         self._anim_id = None
@@ -598,17 +617,20 @@ class _ScrollGradientBase(Gtk.Overlay):
 
         self._canvas = Gtk.DrawingArea()
         self._canvas.set_can_target(False)
-        self._canvas.set_draw_func(self._draw)
+        self._canvas.set_draw_func(weak_method(self, "_draw"))
         self.add_overlay(self._canvas)
 
         adj = self._get_adjustment()
-        adj.connect("value-changed", lambda *_: self._canvas.queue_draw())
-        adj.connect("changed", lambda *_: self._canvas.queue_draw())
+        canvas_draw = weak_method(
+            self._canvas, "queue_draw", pass_args=False)
+        adj.connect("value-changed", canvas_draw)
+        adj.connect("changed", canvas_draw)
 
         self._scroll_controller = Gtk.EventControllerScroll.new(
             Gtk.EventControllerScrollFlags.BOTH_AXES
         )
-        self._scroll_controller.connect("scroll", self._on_scroll_event)
+        self._scroll_controller.connect(
+            "scroll", weak_method(self, "_on_scroll_event"))
         self._scroll.add_controller(self._scroll_controller)
 
     def _on_destroy(self, _widget):

@@ -5,6 +5,7 @@ Author: thnikk
 
 import inspect
 import logging
+import weakref
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -19,6 +20,32 @@ align = {
     "center": Gtk.Align.CENTER,
 }
 align_map = align
+
+
+def weak_method(obj, name, pass_args=True):
+    """
+    Return a callback that invokes ``obj.<name>`` through a weakref.
+
+    GObject signal connections hold a strong reference to the Python
+    callable. A bound method keeps its instance alive, so connecting
+    ``obj.connect(sig, self.handler)`` creates a cycle that PyGObject
+    cannot collect. This wrapper breaks that cycle.
+
+    Set ``pass_args`` to False for methods such as ``queue_draw`` that
+    take no arguments when connected to a signal.
+    """
+    obj_ref = weakref.ref(obj)
+
+    def callback(*args):
+        target = obj_ref()
+        if target is None:
+            return None
+        method = getattr(target, name)
+        if pass_args:
+            return method(*args)
+        return method()
+
+    return callback
 
 
 def print_debug(msg, name=None, color=None) -> None:
