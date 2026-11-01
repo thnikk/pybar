@@ -20,8 +20,73 @@ class Volume(c.BaseModule):
             'default': {},
             'label': 'Custom Icons',
             'description': 'Custom icons to use for devices (name: icon)'
+        },
+        'group_programs': {
+            'type': 'boolean',
+            'default': False,
+            'label': 'Group Application Streams',
+            'description': (
+                'Combine sink inputs from the same application binary '
+                'into a single volume row'
+            )
         }
     }
+
+    @staticmethod
+    def _sink_key(proplist):
+        """Return the grouping key for a sink input proplist."""
+        return (
+            proplist.get('application.process.binary')
+            or proplist.get('application.binary')
+            or proplist.get('application.name')
+            or 'Unknown Application'
+        )
+
+    def _group_programs(self, programs):
+        """Collapse serialized sink inputs into per-binary groups."""
+        groups = {}
+        for program in programs:
+            key = self._sink_key(program.get('proplist', {}))
+            groups.setdefault(key, []).append(program)
+
+        grouped = []
+        for key, members in groups.items():
+            proplists = [m.get('proplist', {}) for m in members]
+            app_name = next(
+                (p.get('application.name') for p in proplists
+                 if p.get('application.name')),
+                key)
+            binary = next(
+                (p.get('application.process.binary')
+                 or p.get('application.binary') for p in proplists
+                 if (p.get('application.process.binary')
+                     or p.get('application.binary'))),
+                None)
+            grouped.append({
+                'index': key,
+                'name': binary or key,
+                'description': app_name,
+                'volume': (
+                    sum(m.get('volume', 0) for m in members)
+                    / len(members)),
+                'mute': any(m.get('mute', False) for m in members),
+                'proplist': proplists[0],
+                'group': True,
+                'group_key': key,
+                'binary': binary,
+                'members': [m['index'] for m in members],
+                'stream_count': len(members),
+            })
+        grouped.sort(key=lambda g: min(g['members']))
+        return grouped
+
+    @staticmethod
+    def _program_subtitle(device):
+        """Return the subtitle for a grouped sink input row."""
+        count = device.get('stream_count', 1)
+        if count > 1:
+            return f'{count} streams'
+        return device.get('proplist', {}).get('media.name')
 
     def get_volume_data(self, pulse, blacklist=None):
         """ Get current pulse data """
@@ -72,6 +137,10 @@ class Volume(c.BaseModule):
                     'proplist': proplist
                 }
 
+            programs = [serialize_device(s) for s in sink_inputs]
+            if self.config.get('group_programs', False):
+                programs = self._group_programs(programs)
+
             return {
                 'default_sink': serialize_device(default_sink)
                 if default_sink else None,
@@ -79,7 +148,7 @@ class Volume(c.BaseModule):
                 if default_source else None,
                 'outputs': [serialize_device(s) for s in sinks],
                 'inputs': [serialize_device(s) for s in sources],
-                'programs': [serialize_device(s) for s in sink_inputs]
+                'programs': programs
             }
         except Exception as e:
             c.print_debug(f"Error fetching volume data: {e}", color='red')
@@ -187,17 +256,32 @@ class Volume(c.BaseModule):
             next_sink = valid_sinks[(idx + 1) % len(valid_sinks)]
             pulse.default_set(next_sink)
 
+    def _find_sink_inputs(self, pulse, target):
+        """Find sink inputs by index, or by group key for grouped rows."""
+        try:
+            sink_inputs = pulse.sink_input_list()
+        except pulsectl.PulseError:
+            return []
+        if isinstance(target, str):
+            return [
+                s for s in sink_inputs
+                if self._sink_key(dict(s.proplist)) == target
+            ]
+        return [s for s in sink_inputs if s.index == target]
+
     def toggle_mute(self, section, index, state):
         with pulsectl.Pulse('volume-action') as pulse:
+            if section == 'Programs':
+                for dev in self._find_sink_inputs(pulse, index):
+                    pulse.mute(dev, state)
+                return True
+
             dev = None
             if section == 'Outputs':
                 dev = next((s for s in pulse.sink_list()
                            if s.index == index), None)
             elif section == 'Inputs':
                 dev = next((s for s in pulse.source_list()
-                           if s.index == index), None)
-            elif section == 'Programs':
-                dev = next((s for s in pulse.sink_input_list()
                            if s.index == index), None)
 
             if dev:
@@ -206,15 +290,17 @@ class Volume(c.BaseModule):
 
     def set_dev_volume(self, section, index, value):
         with pulsectl.Pulse('volume-action') as pulse:
+            if section == 'Programs':
+                for dev in self._find_sink_inputs(pulse, index):
+                    pulse.volume_set_all_chans(dev, value / 100)
+                return
+
             dev = None
             if section == 'Outputs':
                 dev = next((s for s in pulse.sink_list()
                            if s.index == index), None)
             elif section == 'Inputs':
                 dev = next((s for s in pulse.source_list()
-                           if s.index == index), None)
-            elif section == 'Programs':
-                dev = next((s for s in pulse.sink_input_list()
                            if s.index == index), None)
 
             if dev:
@@ -235,10 +321,17 @@ class Volume(c.BaseModule):
 
     def build_device_row(self, section, device, default_name=None):
         """Build a VolumeSliderRow for a single pulse device."""
-        title = device.get('proplist', {}).get(
-            'application.process.binary',
-            device.get('description', 'Unknown'))
-        subtitle = device.get('name')
+        if device.get('group'):
+            title = device.get('description') or str(device['index'])
+            binary = device.get('binary')
+            if binary and binary != title:
+                title = f'{title} ({binary})'
+            subtitle = self._program_subtitle(device)
+        else:
+            title = device.get('proplist', {}).get(
+                'application.process.binary',
+                device.get('description', 'Unknown'))
+            subtitle = device.get('name')
         index = device['index']
         volume = round(device.get('volume', 0) * 100)
         is_muted = bool(device.get('mute', False))
@@ -454,6 +547,10 @@ class Volume(c.BaseModule):
                     row.set_volume_silent(new_vol)
                 if row.is_muted != bool(d['mute']):
                     row.set_mute_silent(bool(d['mute']))
+                if section == 'Programs' and d.get('group'):
+                    new_subtitle = self._program_subtitle(d)
+                    if row.subtitle_text != new_subtitle:
+                        row.set_subtitle(new_subtitle)
                 if section in ('Outputs', 'Inputs'):
                     row.set_is_default(
                         d.get('name') == default_names[section])

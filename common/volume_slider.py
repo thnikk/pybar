@@ -48,22 +48,21 @@ class VolumeSliderRow(Gtk.Box):
         title_box.set_hexpand(True)
         title_box.set_valign(Gtk.Align.CENTER)
 
-        title_label = Gtk.Label()
-        title_label.set_text(title)
-        title_label.set_halign(Gtk.Align.START)
-        title_label.set_ellipsize(3)
-        title_label.set_max_width_chars(30)
-        title_label.add_css_class("title-label")
-        title_box.append(title_label)
+        self.title_box = title_box
+        self.title_text = title
+        self.subtitle_text = None
+        self.subtitle_label = None
+
+        self.title_label = Gtk.Label()
+        self.title_label.set_text(title)
+        self.title_label.set_halign(Gtk.Align.START)
+        self.title_label.set_ellipsize(3)
+        self.title_label.set_max_width_chars(30)
+        self.title_label.add_css_class("title-label")
+        title_box.append(self.title_label)
 
         if subtitle and subtitle != title:
-            subtitle_label = Gtk.Label()
-            subtitle_label.set_text(subtitle)
-            subtitle_label.set_halign(Gtk.Align.START)
-            subtitle_label.set_ellipsize(3)
-            subtitle_label.set_max_width_chars(35)
-            subtitle_label.add_css_class("subtitle-label")
-            title_box.append(subtitle_label)
+            self._create_subtitle_label(subtitle)
 
         content_box.append(title_box)
 
@@ -154,6 +153,29 @@ class VolumeSliderRow(Gtk.Box):
             self.progress_bar.add_css_class("muted")
         else:
             self.progress_bar.remove_css_class("muted")
+
+    def _create_subtitle_label(self, text):
+        """Create the subtitle label if needed and set its text."""
+        if self.subtitle_label is None:
+            self.subtitle_label = Gtk.Label()
+            self.subtitle_label.set_halign(Gtk.Align.START)
+            self.subtitle_label.set_ellipsize(3)
+            self.subtitle_label.set_max_width_chars(35)
+            self.subtitle_label.add_css_class("subtitle-label")
+            self.title_box.append(self.subtitle_label)
+        self.subtitle_label.set_text(text)
+        self.subtitle_text = text
+
+    def set_subtitle(self, text):
+        """Set the subtitle, removing the label when text is empty."""
+        text = text or None
+        if not text or text == self.title_text:
+            if self.subtitle_label is not None:
+                self.title_box.remove(self.subtitle_label)
+                self.subtitle_label = None
+            self.subtitle_text = None
+            return
+        self._create_subtitle_label(text)
 
     def set_volume_silent(self, value):
         """Set volume (0–100) without triggering the volume callback."""
