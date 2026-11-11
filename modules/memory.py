@@ -19,7 +19,6 @@ class MemoryBar(c.PillBar):
 
     def __init__(self, height=12, radius=6):
         super().__init__(height=height, radius=radius, wrap_width=40, hover_delay=0)
-        self.set_has_tooltip(False)
 
     def update(self, percent, procs=None, proc_percent=None,
                unaccounted_text=None):
@@ -148,8 +147,6 @@ class Memory(c.BaseModule):
         self._pss_refreshed_at = 0.0
         # Summed PSS of every process, used for the unaccounted slice.
         self._total_pss = None
-        # Latest system breakdown text, shown when hovering the bar item.
-        self._breakdown_text = ''
 
     @staticmethod
     def _read_pss(pid):
@@ -684,11 +681,6 @@ class Memory(c.BaseModule):
 
     def _on_popover_map(self, popover):
         """Refresh process stats with PSS while the popover is visible."""
-        # The bar-item hover text and the popover would otherwise overlap.
-        parent = popover.get_parent()
-        hover = getattr(parent, '_hover_popover', None)
-        if hover:
-            hover.popdown()
         self._open_popovers.add(popover)
         # Force a fresh PSS pass on open regardless of the refresh throttle.
         self._pss_refreshed_at = 0.0
@@ -703,17 +695,12 @@ class Memory(c.BaseModule):
         # Use base class create_widget to benefit from weakref-protected subscription
         m = super().create_widget(bar)
         m.set_icon('')
-        # Show the unaccounted breakdown on hover, without requiring the
-        # popover to be open first.
-        c.set_hover_popover(
-            m, lambda: self._breakdown_text, delay=400, wrap_width=40)
         return m
 
     def update_ui(self, widget, data):
         if not data:
             return
         widget.set_label(data.get('text', ''))
-        self._breakdown_text = data.get('unaccounted_text', '')
 
         compare_data = data.copy()
         compare_data.pop('timestamp', None)

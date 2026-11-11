@@ -18,7 +18,6 @@ class GpuVramBar(c.PillBar):
     def __init__(self, height=12, radius=6):
         super().__init__(
             height=height, radius=radius, wrap_width=40, hover_delay=0)
-        self.set_has_tooltip(False)
 
     def update(self, mem_util, procs=None):
         """

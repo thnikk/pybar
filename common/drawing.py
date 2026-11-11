@@ -485,8 +485,7 @@ class PillBar(Gtk.DrawingArea):
         self.hover_delay = hover_delay
         self.segments = []
         self.set_draw_func(weak_method(self, "on_draw"))
-        self.set_has_tooltip(True)
-        self.connect("query-tooltip", weak_method(self, "on_query_tooltip"))
+        self.set_has_tooltip(False)
 
         self.hover_popover = None
         self._wrap_width = wrap_width
@@ -534,20 +533,6 @@ class PillBar(Gtk.DrawingArea):
     def update(self, segments):
         self.segments = segments or []
         self.queue_draw()
-
-    def on_query_tooltip(self, widget, x, y, keyboard_mode, tooltip):
-        if not self.segments:
-            return False
-        width = self.get_width()
-        current_x = 0
-        for s in self.segments:
-            w = (s["percent"] / 100) * width
-            if current_x <= x <= current_x + w:
-                if s.get("tooltip"):
-                    tooltip.set_text(s["tooltip"])
-                    return True
-            current_x += w
-        return False
 
     def on_draw(self, area, cr, width, height):
         cr.save()

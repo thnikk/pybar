@@ -190,7 +190,6 @@ class Disks(c.BaseModule):
         pill_container.set_margin_top(0)
 
         pill = c.PillBar(height=12)
-        pill.set_has_tooltip(False)  # Use HoverPopover only
         pill.update(data['segments'])
         pill_container.append(pill)
         combined_box.append(pill_container)
