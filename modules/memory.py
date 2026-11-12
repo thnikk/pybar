@@ -400,7 +400,11 @@ class Memory(c.BaseModule):
         swap = psutil.swap_memory()
 
         total = round(mem.total / (1024.0 ** 3), 1)
-        used = round(mem.used / (1024.0 ** 3), 1)
+        # psutil's "used" excludes Shmem/tmpfs and reclaimable cache,
+        # while "percent" is based on MemAvailable. Use the same
+        # MemAvailable basis so the displayed used figure matches the
+        # bar and includes tmpfs.
+        used = round((mem.total - mem.available) / (1024.0 ** 3), 1)
         total_bytes = mem.total
 
         total_swap = round(swap.total / (1024.0 ** 3), 1)
