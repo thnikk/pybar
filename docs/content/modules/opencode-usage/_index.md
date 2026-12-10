@@ -43,6 +43,7 @@ The module looks for a key in this order, using the first one it finds:
 | `api_key`       | string   | `''`       | OpenCode Go API key (leave empty to auto-detect)   |
 | `display`       | choice   | `monthly`  | Window shown in the bar: `monthly`, `weekly`, `rolling`, or `worst` |
 | `show_remaining`| boolean  | `false`    | Show remaining percent instead of used percent     |
+| `pace`          | choice   | `monthly`  | Pace segment: `monthly`, `all`, or `off`           |
 | `format`        | string   | `'{}%'`    | Bar label format, with `{}` as the percent         |
 | `icon`          | string   | `'\uf121'` | Icon shown before the text (empty string to hide)  |
 | `warn`          | integer  | `80`       | Percent at which the widget turns orange           |
@@ -55,6 +56,10 @@ The module looks for a key in this order, using the first one it finds:
 
 - Clicking the module opens a popover with a bar for each window and its reset
   time underneath.
+- With `pace` enabled, the bar shows how far through the window you are as a
+  second segment: dim green between your usage and the elapsed point when
+  you're under pace, and red between the elapsed point and your usage when
+  you're over it. Hover a segment to see the exact pace.
 - The widget turns orange at the `warn` threshold and red at `critical`.
 - The "By model" section lists the top models by cost for the selected window,
   read from OpenCode's local database (`session_v2`). It only covers sessions

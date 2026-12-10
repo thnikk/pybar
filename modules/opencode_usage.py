@@ -3,6 +3,7 @@
 Description: OpenCode Go subscription usage module
 Author: thnikk
 """
+import calendar
 import json
 import os
 import sqlite3
@@ -43,6 +44,9 @@ SEVERITY_CLASS = {
 
 # Neutral color for the per-model bars (#8fa1be)
 MODEL_BAR_COLOR = (0.561, 0.631, 0.745)
+
+# Dim green for the pace segment while still under the elapsed pace
+PACE_COLOR = (0.427, 0.541, 0.369)  # #6d8a5e
 
 
 def opencode_auth_path():
@@ -95,6 +99,16 @@ class OpenCodeUsage(c.BaseModule):
             'description': (
                 'Show remaining percent instead of used percent'
             )
+        },
+        'pace': {
+            'type': 'choice',
+            'default': 'monthly',
+            'label': 'Pace Segment',
+            'description': (
+                'Mark how much of the window has elapsed behind the '
+                'usage bar (dim green when under pace, red when over)'
+            ),
+            'choices': ['monthly', 'all', 'off']
         },
         'format': {
             'type': 'string',
@@ -238,6 +252,43 @@ class OpenCodeUsage(c.BaseModule):
                 pass
         return int((datetime.now(timezone.utc) - duration).timestamp() * 1000)
 
+    @staticmethod
+    def _parse_reset(resets_at):
+        """Parse a resetsAt timestamp into an aware UTC datetime."""
+        try:
+            dt = datetime.fromisoformat(str(resets_at).replace('Z', '+00:00'))
+        except (ValueError, TypeError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @staticmethod
+    def _month_start(end):
+        """Start of the monthly period ending at `end`."""
+        year, month = end.year, end.month - 1
+        if month < 1:
+            year -= 1
+            month = 12
+        day = min(end.day, calendar.monthrange(year, month)[1])
+        return end.replace(year=year, month=month, day=day)
+
+    def _window_elapsed(self, window, resets_at):
+        """Percent (0-100) of the usage window that has elapsed."""
+        end = self._parse_reset(resets_at)
+        if end is None:
+            return None
+        if window == 'monthly':
+            start = self._month_start(end)
+        else:
+            start = end - WINDOW_DURATIONS.get(
+                window, WINDOW_DURATIONS['monthly'])
+        span = (end - start).total_seconds()
+        if span <= 0:
+            return None
+        elapsed = (datetime.now(timezone.utc) - start).total_seconds()
+        return max(0.0, min(100.0, elapsed / span * 100))
+
     def _fetch_models(self, window, windows):
         """Aggregate per-model cost from OpenCode's local database."""
         path = self._db_path()
@@ -338,7 +389,9 @@ class OpenCodeUsage(c.BaseModule):
             windows[name] = {
                 'percent': percent,
                 'status': w.get('status') or 'ok',
-                'resets_at': w.get('resetsAt') or ''
+                'resets_at': w.get('resetsAt') or '',
+                'elapsed': self._window_elapsed(
+                    name, w.get('resetsAt') or '')
             }
 
         selected = self.config.get('display', 'monthly')
@@ -384,10 +437,8 @@ class OpenCodeUsage(c.BaseModule):
         """Human friendly countdown to a usage window reset."""
         if not resets_at:
             return ''
-        try:
-            dt = datetime.fromisoformat(
-                str(resets_at).replace('Z', '+00:00'))
-        except (ValueError, TypeError):
+        dt = self._parse_reset(resets_at)
+        if dt is None:
             return ''
         delta = dt - datetime.now(timezone.utc)
         total_min = int(delta.total_seconds() // 60)
@@ -400,6 +451,54 @@ class OpenCodeUsage(c.BaseModule):
         if hours:
             return f'resets in {hours}h {mins}m'
         return f'resets in {mins}m'
+
+    def _bar_segments(self, name, percent, severity, win):
+        """PillBar segments for a window, with an optional pace segment."""
+        used = max(0, min(100, percent))
+        used_segment = {
+            'percent': used,
+            'color': SEVERITY_COLORS[severity],
+            'tooltip': f'{used}% used'
+        }
+
+        mode = self.config.get('pace', 'monthly')
+        show = mode == 'all' or (mode == 'monthly' and name == 'monthly')
+        elapsed = win.get('elapsed')
+        if not show or elapsed is None:
+            return [used_segment]
+
+        elapsed = max(0.0, min(100.0, float(elapsed)))
+        if elapsed <= 0 or abs(used - elapsed) < 0.5:
+            return [used_segment]
+
+        if used < elapsed:
+            return [
+                used_segment,
+                {
+                    'percent': elapsed - used,
+                    'color': PACE_COLOR,
+                    'tooltip': (
+                        f'{elapsed:.0f}% of window elapsed · '
+                        f'{elapsed - used:.0f}% under pace'
+                    )
+                }
+            ]
+
+        return [
+            {
+                'percent': elapsed,
+                'color': SEVERITY_COLORS[severity],
+                'tooltip': f'{elapsed:.0f}% of window elapsed'
+            },
+            {
+                'percent': used - elapsed,
+                'color': SEVERITY_COLORS['red'],
+                'tooltip': (
+                    f'{used - elapsed:.0f}% over pace · '
+                    f'{elapsed:.0f}% of window elapsed'
+                )
+            }
+        ]
 
     def build_popover(self, widget, data):
         """Build popover with a bar per usage window."""
@@ -435,11 +534,7 @@ class OpenCodeUsage(c.BaseModule):
 
             bar = c.PillBar(height=10, radius=5)
             bar.set_hexpand(True)
-            bar.update([{
-                'percent': percent,
-                'color': SEVERITY_COLORS[severity],
-                'tooltip': f'{percent}% used'
-            }])
+            bar.update(self._bar_segments(name, percent, severity, win))
             row.append(bar)
 
             reset = self._resets_in(win.get('resets_at'))
@@ -501,7 +596,11 @@ class OpenCodeUsage(c.BaseModule):
             data.get('selected'),
             data.get('worst'),
             tuple(
-                (w.get('percent'), w.get('status'), w.get('resets_at'))
+                (
+                    w.get('percent'), w.get('status'), w.get('resets_at'),
+                    None if w.get('elapsed') is None
+                    else int(w['elapsed'])
+                )
                 for w in data['windows'].values()
             ),
             tuple(
